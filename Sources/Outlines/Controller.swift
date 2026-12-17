@@ -15,6 +15,8 @@ import OutlinesCore
     private var permissionTimer: Timer?
     private var lastCornerClick: (corner: Corner, time: TimeInterval)?
     private var swallowNextUp = false
+    /// True after Bordas showed the desktop and nothing has restored the windows yet.
+    private var desktopShown = false
 
     private init() {}
 
@@ -102,15 +104,26 @@ import OutlinesCore
         }
         let s = SettingsStore.shared.settings
         guard s.enabled, let t = multitouch.singleTouch, let c = s.engine.corner(at: t),
-              s.action(for: c) != .none else { lastCornerClick = nil; return false }
+              s.action(for: c) != .none else {
+            lastCornerClick = nil
+            if type == .leftMouseDown { desktopShown = false }  // any other click brings the windows back
+            return false
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if let last = lastCornerClick, last.corner == c, now - last.time <= s.engine.doubleTapWindow {
             lastCornerClick = nil
             swallowNextUp = true
-            perform(.doubleTap(c))
+            perform(.doubleTap(c), viaClick: true)
             return true
         }
         lastCornerClick = (c, now)
+        // A lone click (no second one in time) also restores the windows if the desktop was shown.
+        DispatchQueue.main.asyncAfter(deadline: .now() + s.engine.doubleTapWindow + 0.05) {
+            MainActor.assumeIsolated {
+                let me = Controller.shared
+                if let l = me.lastCornerClick, l.time == now { me.desktopShown = false; me.lastCornerClick = nil }
+            }
+        }
         return false
     }
 
@@ -122,6 +135,7 @@ import OutlinesCore
             firedDuringCapture = false
         }
         for e in events {
+            if case .doubleTap = e {} else if captureStart != nil { Pointer.hide() }
             firedDuringCapture = true
             perform(e)
         }
@@ -129,11 +143,12 @@ import OutlinesCore
             // Put the pointer back where the gesture began, but only for real gestures:
             // a touch that escaped toward the center was ordinary cursor movement.
             if firedDuringCapture { CGWarpMouseCursorPosition(start) }
+            Pointer.show()
             captureStart = nil
         }
     }
 
-    private func perform(_ e: GestureEvent) {
+    private func perform(_ e: GestureEvent, viaClick: Bool = false) {
         let s = SettingsStore.shared.settings
         switch e {
         case let .slide(edge, steps):
@@ -168,6 +183,12 @@ import OutlinesCore
             note("toque duplo \(corner.rawValue): \(action.label)")
             if action != .none {
                 if s.haptics { haptic() }
+                if action == .preset(.showDesktop) {
+                    // With a physical double click the first click lands on the wallpaper and
+                    // already restores the windows; pressing F11 again would hide them anew.
+                    if viaClick && desktopShown { desktopShown = false; note("janelas restauradas"); return }
+                    desktopShown.toggle()
+                }
                 CornerRunner.run(action)
             }
         }
